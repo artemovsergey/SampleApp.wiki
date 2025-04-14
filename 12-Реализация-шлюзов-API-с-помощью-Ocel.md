@@ -32,7 +32,6 @@
 
 Например, у eShopOnContainers есть около шести типов внутренних микрослужб, которые требуется публиковать через шлюзы API, как показано на следующем рисунке.
 
-![Uploading image.png…]()
 
 Рис. 6-29. Папки микрослужб в решении eShopOnContainers в Visual Studio
 
@@ -389,4 +388,179 @@ webmarketingapigw:
 При использовании Ocelot вы можете разместить службу проверки подлинности, например службу веб-API ASP.NET Core с маркером проверки подлинности от [IdentityServer](https://learn.microsoft.com/ru-ru/dotnet/architecture/cloud-native/identity-server), внутри или вне шлюза API.
 
 Поскольку eShopOnContainers использует разные шлюзы API с границами на основе BFF и областей бизнеса, службы идентификации или проверки подлинности находятся за пределами шлюзов API (выделено желтым на следующей схеме).
+
+![](https://learn.microsoft.com/ru-ru/dotnet/architecture/microservices/multi-container-microservice-net-applications/media/implement-api-gateways-with-ocelot/eshoponcontainers-identity-service-position.png)
+
+Рис. 6-39. Положение службы идентификации в eShopOnContainers
+
+Тем не менее Ocelot также поддерживает размещение микрослужбы идентификации или проверки подлинности в границах шлюза API, как показано на этой схеме.
+
+![](https://learn.microsoft.com/ru-ru/dotnet/architecture/microservices/multi-container-microservice-net-applications/media/implement-api-gateways-with-ocelot/ocelot-authentication.png)
+
+Рис. 6-40. Проверка подлинности в Ocelot
+
+Как показано на предыдущей схеме, когда микрослужба удостоверений находится под шлюзом API (AG): 1) группа доступности запрашивает маркер проверки подлинности из микрослужбы удостоверений, 2) Микрослужба удостоверений возвращает маркер в группу доступности, 3-4) групп доступности запросов от микрослужб с помощью маркера проверки подлинности. Так как приложение eShopOnContainers разделило шлюз API на несколько BFF (Backend for Frontend) и шлюзов API для областей бизнеса, для решения общих задач также можно создать дополнительный шлюз API. Такой вариант подойдет для более сложной архитектуры на базе микрослужб с несколькими микрослужбами, выполняющими общие задачи. Так как в eShopOnContainers есть только одна общая задача, для простоты было решено обрабатывать службу безопасности вне области шлюза API.
+
+В любом случае, если безопасность приложения обеспечивается на уровне шлюзов API, модуль проверки подлинности шлюза API Ocelot посещается первым при попытке использовать защищенную микрослужбу. Он перенаправляет HTTP-запросы в микрослужбу идентификации или проверки подлинности для получения маркера доступа, поэтому вы можете посещать защищенные службы с маркером доступа.
+
+Чтобы защитить любую службу с помощью проверки подлинности на уровне шлюза API, укажите AuthenticationProviderKey в соответствующих параметрах в файле configuration.json.
+
+```Csharp
+{
+      "DownstreamPathTemplate": "/api/{version}/{everything}",
+      "DownstreamScheme": "http",
+      "DownstreamHostAndPorts": [
+        {
+          "Host": "basket-api",
+          "Port": 80
+        }
+      ],
+      "UpstreamPathTemplate": "/api/{version}/b/{everything}",
+      "UpstreamHttpMethod": [],
+      "AuthenticationOptions": {
+        "AuthenticationProviderKey": "IdentityApiKey",
+        "AllowedScopes": []
+      }
+    }
+```
+
+При запуске Ocelot он будет смотреть на AuthenticationOptions.AuthenticationProviderKey для объектов ReRoute и проверит наличие поставщика проверки подлинности, зарегистрированного с указанным ключом. Если его нет, Ocelot не будет запущен. Если он есть, объект ReRoute будет использовать этого поставщика при выполнении.
+
+Поскольку Ocelot WebHost настраивается с помощью authenticationProviderKey = "IdentityApiKey", он требует проверки подлинности каждый раз, когда у службы есть запросы без маркера проверки подлинности.
+
+```Csharp
+namespace OcelotApiGw
+{
+    public class Startup
+    {
+        private readonly IConfiguration _cfg;
+
+        public Startup(IConfiguration configuration) => _cfg = configuration;
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            var identityUrl = _cfg.GetValue<string>("IdentityUrl");
+            var authenticationProviderKey = "IdentityApiKey";
+                         //…
+            services.AddAuthentication()
+                .AddJwtBearer(authenticationProviderKey, x =>
+                {
+                    x.Authority = identityUrl;
+                    x.RequireHttpsMetadata = false;
+                    x.TokenValidationParameters = new Microsoft.IdentityModel.Tokens.TokenValidationParameters()
+                    {
+                        ValidAudiences = new[] { "orders", "basket", "locations", "marketing", "mobileshoppingagg", "webshoppingagg" }
+                    };
+                });
+            //...
+        }
+    }
+}
+```
+
+Затем необходимо также настроить авторизацию с помощью атрибута [Authorize] в любом ресурсе, к которому требуется доступ, например в микрослужбах, как в контроллере микрослужбы корзины в следующем примере.
+
+```Csharp
+namespace Microsoft.eShopOnContainers.Services.Basket.API.Controllers
+{
+    [Route("api/v1/[controller]")]
+    [Authorize]
+    public class BasketController : Controller
+    {
+      //...
+    }
+}
+```
+
+Объекты ValidAudiences, например basket, коррелируют с аудиторией, определенной в каждой микрослужбе с помощью AddJwtBearer() в ConfigureServices() в классе Startup, как показано в приведенном ниже коде.
+
+```Csharp
+// prevent from mapping "sub" claim to nameidentifier.
+JwtSecurityTokenHandler.DefaultInboundClaimTypeMap.Clear();
+
+var identityUrl = Configuration.GetValue<string>("IdentityUrl");
+
+services.AddAuthentication(options =>
+{
+    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
+    options.DefaultChallengeScheme = JwtBearerDefaults.AuthenticationScheme;
+
+}).AddJwtBearer(options =>
+{
+    options.Authority = identityUrl;
+    options.RequireHttpsMetadata = false;
+    options.Audience = "basket";
+});
+```
+
+При попытке получить доступ к любой защищенной микрослужбе, такой как микрослужба корзины с URL-адресом ReRoute на основе шлюза API, например http://host.docker.internal:5202/api/v1/b/basket/1, возникнет ошибка 401 (неавторизованный доступ), если вы не предоставите допустимый токен. С другой стороны, если URL-адрес ReRoute прошел проверку подлинности, Ocelot будет вызывать связанную с ним подчиненную схему (URL-адрес внутренней микрослужбы).
+
+Авторизация на уровне объектов ReRoute Ocelot Ocelot поддерживает авторизацию на основе утверждений, которая вычисляется после проверки подлинности. Вы задаете авторизацию на уровне маршрута, добавляя приведенные ниже строки в конфигурацию перенаправления.
+
+```json
+"RouteClaimsRequirement": {
+    "UserType": "employee"
+}
+```
+В этом примере при вызове ПО промежуточного слоя авторизации Ocelot обнаружит, имеет ли пользователь тип утверждения UserType в маркере и имеет ли это утверждение значение "employee". Если это не так, пользователь не будет авторизован, и возникнет ошибка 403 (доступ запрещен).
+
+## Использование Kubernetes Ingress и шлюзов API Ocelot
+
+При использовании Kubernetes (как в кластере Службы Azure Kubernetes) вы обычно унифицируете все HTTP-запросы через [уровень Kubernetes Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/) на основе Nginx.
+
+Если в Kubernetes вы не используете точку входа, IP-адреса ваших служб и модулей pod могут перенаправляться только сетью кластера.
+
+Но если вы используете точку входа, у вас есть промежуточный уровень между Интернетом и службами (включая шлюзы API), который выступает в качестве обратного прокси-сервера.
+
+Точка входа — это набор правил, которые разрешают входящие подключения к службам кластера. Точка входа настраивается для предоставления службам доступных извне URL-адресов, распределения нагрузки трафика, завершения SSL-запросов и многого другого. Пользователи запрашивают точку входа с помощью запроса POST для ресурса Ingress к серверу API.
+
+В eShopOnContainers при локальной разработке и использовании только компьютера разработки в качестве узла Docker вы используете не точку входа, а только несколько шлюзов API.
+
+Но при ориентации на рабочую среду на основе Kubernetes eShopOnContainers использует точку входа перед шлюзами API. Таким образом, клиенты по-прежнему вызывают тот же базовый URL-адрес, но запросы направляются к нескольким шлюзам API или BFF.
+
+Шлюзы API — это внешний интерфейс, взаимодействующий только со службами, но не с веб-приложениями, которые обычно находятся вне области их действия. Кроме того, шлюзы API могут скрывать некоторые внутренние микрослужбы.
+
+Но точка входа просто перенаправляет запросы HTTP и не пытается скрыть микрослужбы или веб-приложения.
+
+В идеальной архитектуре есть входящий уровень Nginx в Kubernetes перед веб-приложениями, а также несколько шлюзов API Ocelot/BFF, как показано на приведенной ниже схеме.
+
+![](https://learn.microsoft.com/ru-ru/dotnet/architecture/microservices/multi-container-microservice-net-applications/media/implement-api-gateways-with-ocelot/eshoponcontainer-ingress-tier.png)
+
+Рис. 6-41. Входящий уровень в eShopOnContainers при развертывании в Kubernetes
+
+Kubernetes Ingress выступает в качестве обратного прокси-сервера для всего трафика, направляемого в приложение, включая веб-приложения, которые не входят в область действия шлюза API. При развертывании eShopOnContainers в Kubernetes предоставляется всего несколько служб или конечных точек через точку входа, в основном только следующий список постфиксов в URL-адресах:
+
+/ для клиента веб-приложения SPA
+/webmvc для клиента веб-приложения MVC
+/webstatus для клиента веб-приложения с отображением состояния или проверки работоспособности
+/webshoppingapigw для веб-BFF и бизнес-процессов покупок
+/webmarketingapigw для веб-BFF и бизнес-процессов маркетинга
+/mobileshoppingapigw для мобильного BFF и бизнес-процессов покупок
+/mobilemarketingapigw для мобильного -BFF и бизнес-процессов маркетинга
+При развертывании в Kubernetes каждый шлюз API Ocelot использует отдельный файл configuration.json для каждого модуля pod, управляющего шлюзами API. Эти файлы configuration.json предоставляются путем подключения (изначально с помощью сценария deploy.ps1) тома, созданного на основе схемы конфигурации Kubernetes с именем ocelot. Каждый контейнер подключает связанный файл конфигурации в папку контейнера с именем /app/configuration.
+
+В файлах исходного кода eShopOnContainers исходные файлы configuration.json можно найти в папке k8s/ocelot/. Существует один файл для каждого BFF/шлюза API.
+
+## Дополнительные перекрестные функции в шлюзе API Ocelot
+
+Изучите другие важные функции, связанные с использованием шлюза API Ocelot, по следующим ссылкам.
+
+Обнаружение службы на стороне клиента через интеграцию Ocelot с Consul или Eureka
+https://ocelot.readthedocs.io/en/latest/features/servicediscovery.html
+
+Кэширование на уровне шлюза API
+https://ocelot.readthedocs.io/en/latest/features/caching.html
+
+Ведение журнала на уровне шлюза API
+https://ocelot.readthedocs.io/en/latest/features/logging.html
+
+Качество обслуживания (повторы и размыкатели цепи) на уровне шлюза API
+https://ocelot.readthedocs.io/en/latest/features/qualityofservice.html
+
+Ограничение частоты
+https://ocelot.readthedocs.io/en/latest/features/ratelimiting.html
+
+Swagger для Ocelot
+https://github.com/Burgyn/MMLib.SwaggerForOcelot
+
 
